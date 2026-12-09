@@ -1,0 +1,24 @@
+services:
+  bid-auction:
+    build: .
+    image: bid-auction:latest
+    container_name: bid-auction
+    restart: unless-stopped
+    ports:
+      - "5091:5091"
+    environment:
+      - TZ=Asia/Shanghai
+      # 生产环境务必设置固定值，否则重启后登录会话失效
+      - SECRET_KEY=${SECRET_KEY:-}
+      # 仅首次初始化时生效；留空则自动生成随机初始密码并打印到日志
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      # HTTPS 部署时设为 1
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-0}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5091/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

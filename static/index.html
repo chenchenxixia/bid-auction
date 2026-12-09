@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>销售竞拍报价系统</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- 登录 -->
+  <div id="login" class="login-wrap">
+    <div class="login-box">
+      <h1>销售竞拍报价系统</h1>
+      <p class="sub">请使用管理员或客户临时账号登录</p>
+      <div class="field"><label>账号</label><input id="lg-user" placeholder="请输入账号"></div>
+      <div class="field"><label>密码</label><input id="lg-pass" type="password" placeholder="请输入密码"></div>
+      <div id="lg-msg" class="notice notice-danger hidden"></div>
+      <button class="btn btn-primary" style="width:100%" onclick="doLogin()">登 录</button>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="main" class="hidden">
+    <div class="topbar">
+      <div class="brand">销售竞拍报价系统</div>
+      <div class="right">
+        <span class="name" id="who"></span>
+        <button id="btn-chpwd" class="hidden" onclick="showChangePwd()">修改密码</button>
+        <button onclick="doLogout()">退出登录</button>
+      </div>
+    </div>
+    <div class="container">
+      <div id="nav" class="nav"></div>
+      <div id="page"></div>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <script src="/static/app.js"></script>
+  <script src="/static/customer.js"></script>
+  <script src="/static/admin.js"></script>
+  <script src="/static/admin_detail.js"></script>
+  <script src="/static/admin_misc.js"></script>
+  <script src="/static/admin_clients.js"></script>
+</body>
+</html>
