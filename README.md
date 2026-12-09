@@ -51,6 +51,21 @@
 
 ### 方式一：Docker Compose（推荐）
 
+已发布镜像：`chenchenxixi/bid-auction:latest`（[Docker Hub](https://hub.docker.com/r/chenchenxixi/bid-auction)）。不想本地构建可以直接拉取：
+
+```bash
+docker pull chenchenxixi/bid-auction:latest
+
+docker run -d --name bid-auction --restart unless-stopped \
+  -p 5091:5091 \
+  -e SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  -e ADMIN_PASSWORD="your-strong-password" \
+  -v "$PWD/data:/app/data" \
+  chenchenxixi/bid-auction:latest
+```
+
+或者用 Compose 本地构建：
+
 ```bash
 git clone https://github.com/chenchenxixia/bid-auction.git
 cd bid-auction
