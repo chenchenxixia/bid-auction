@@ -4,7 +4,8 @@ import datetime
 import math
 from flask import Blueprint, request, jsonify
 from db import get_conn, now_str
-from logic import gen_temp_account, refresh_order_status, gen_order_no, gen_client_no
+from logic import (gen_temp_account, refresh_order_status, refresh_all_orders,
+                   gen_order_no, gen_client_no, now_ms, parse_dt)
 from auth import admin_required, super_required, current_user, log_op
 
 admin_bp = Blueprint("admin", __name__)
@@ -42,33 +43,35 @@ def list_orders():
     q = (request.args.get("q") or "").strip()
     date = (request.args.get("date") or "").strip()
     conn = get_conn()
-    sql = "SELECT * FROM sales_orders WHERE status!='deleted'"
+    # 一次批量刷新所有到期单，避免循环里逐单查询/提交
+    refresh_all_orders(conn)
+    sql = (
+        "SELECT o.*, "
+        "(SELECT COUNT(*) FROM customers c WHERE c.order_id=o.id) AS cust_cnt, "
+        "(SELECT COUNT(*) FROM bids b WHERE b.order_id=o.id) AS bid_cnt "
+        "FROM sales_orders o WHERE o.status!='deleted'"
+    )
     args = []
     if u["role"] != "super":
-        sql += " AND (created_by_id=? OR ','||IFNULL(authorized_ids,'')||',' LIKE ?)"
+        sql += " AND (o.created_by_id=? OR ','||IFNULL(o.authorized_ids,'')||',' LIKE ?)"
         args += [u["id"], "," + str(u["id"]) + ","]
     if q:
-        sql += " AND (order_no LIKE ? OR material_name LIKE ? OR title LIKE ?)"
+        sql += " AND (o.order_no LIKE ? OR o.material_name LIKE ? OR o.title LIKE ?)"
         args += ["%" + q + "%"] * 3
     if date:
-        sql += " AND order_date = ?"
+        sql += " AND o.order_date = ?"
         args.append(date)
-    sql += " ORDER BY id DESC"
+    sql += " ORDER BY o.id DESC"
     orders = conn.execute(sql, args).fetchall()
-    result = []
-    for o in orders:
-        o2 = refresh_order_status(conn, o["id"]) or o
-        cust_cnt = conn.execute("SELECT COUNT(*) c FROM customers WHERE order_id=?", (o2["id"],)).fetchone()["c"]
-        bid_cnt = conn.execute("SELECT COUNT(*) c FROM bids WHERE order_id=?", (o2["id"],)).fetchone()["c"]
-        result.append({
-            "id": o2["id"], "order_no": o2["order_no"], "title": o2["title"],
-            "material_name": o2["material_name"], "order_date": o2["order_date"],
-            "bid_start_time": o2["bid_start_time"], "bid_end_time": o2["bid_end_time"],
-            "status": o2["status"], "cust_cnt": cust_cnt, "bid_cnt": bid_cnt,
-            "created_at": o2["created_at"], "mode": o2["mode"] or "one_price",
-            "start_price": o2["start_price"],
-        })
     conn.close()
+    result = [{
+        "id": o["id"], "order_no": o["order_no"], "title": o["title"],
+        "material_name": o["material_name"], "order_date": o["order_date"],
+        "bid_start_time": o["bid_start_time"], "bid_end_time": o["bid_end_time"],
+        "status": o["status"], "cust_cnt": o["cust_cnt"], "bid_cnt": o["bid_cnt"],
+        "created_at": o["created_at"], "mode": o["mode"] or "one_price",
+        "start_price": o["start_price"],
+    } for o in orders]
     return jsonify({"ok": True, "orders": result})
 
 
@@ -83,6 +86,11 @@ def create_order():
     bid_end = data.get("bid_end_time") or ""
     if not bid_start or not bid_end:
         return jsonify({"ok": False, "message": "请设置报价开始与截止时间"})
+    st, en = parse_dt(bid_start), parse_dt(bid_end)
+    if not st or not en:
+        return jsonify({"ok": False, "message": "报价时间格式不正确"})
+    if en <= st:
+        return jsonify({"ok": False, "message": "截止时间必须晚于开始时间"})
     mode = data.get("mode") or "one_price"
     if mode not in ("one_price", "auction"):
         mode = "one_price"
@@ -123,22 +131,29 @@ def create_order():
     if not names:
         conn.close()
         return jsonify({"ok": False, "message": "请至少选择一家参与报价的客户"})
-    order_no = gen_order_no(conn)
-    cur = conn.execute(
-        "INSERT INTO sales_orders(order_no, title, material_name, spec, quantity, unit, order_date, remark, "
-        "bid_start_time, bid_end_time, mode, start_price, status, winner_bid_id, created_by, created_by_id, created_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',NULL,?,?,?)",
-        (order_no, title, material_name, spec, quantity, unit, order_date, remark,
-         bid_start.replace("T", " "), bid_end.replace("T", " "), mode, start_price,
-         u["name"], u["id"], now_str()),
-    )
-    order_id = cur.lastrowid
-    accounts = []
-    for nm, cid in names:
-        uname, pwd = gen_temp_account(conn, order_id, nm, client_id=cid)
-        accounts.append({"cust_name": nm, "username": uname, "password": pwd})
-    conn.commit()
-    conn.close()
+    try:
+        # 串行化“取号 + 插入”，避免并发建单撞 order_no
+        conn.execute("BEGIN IMMEDIATE")
+        order_no = gen_order_no(conn)
+        cur = conn.execute(
+            "INSERT INTO sales_orders(order_no, title, material_name, spec, quantity, unit, order_date, remark, "
+            "bid_start_time, bid_end_time, mode, start_price, status, winner_bid_id, created_by, created_by_id, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',NULL,?,?,?)",
+            (order_no, title, material_name, spec, quantity, unit, order_date, remark,
+             bid_start.replace("T", " "), bid_end.replace("T", " "), mode, start_price,
+             u["name"], u["id"], now_str()),
+        )
+        order_id = cur.lastrowid
+        accounts = []
+        for nm, cid in names:
+            uname, pwd = gen_temp_account(conn, order_id, nm, client_id=cid)
+            accounts.append({"cust_name": nm, "username": uname, "password": pwd})
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     log_op("admin", u.get("role"), u["name"], "新建报价单", "报价单#%s" % order_id,
            "%s 客户%s家" % (title, len(names)))
     return jsonify({"ok": True, "order_id": order_id, "order_no": order_no, "title": title,
@@ -157,6 +172,7 @@ def get_order(oid):
     if not _can_view(u, o):
         conn.close()
         return jsonify({"ok": False, "message": "无权查看该报价单（未获创建者授权）"}), 403
+    can_manage = _can_manage(u, o)
     customers = conn.execute(
         "SELECT id, cust_name, username, password_plain, status FROM customers WHERE order_id=? ORDER BY id",
         (oid,),
@@ -176,16 +192,24 @@ def get_order(oid):
     min_id = bid_list[0]["id"] if bid_list else None
     max_id = bid_list[-1]["id"] if bid_list else None
     current_top = top if top is not None else o["start_price"]
+    customer_list = []
+    for c in customers:
+        d = dict(c)
+        # 只读被授权的子管理员不应拿到临时账号明文密码
+        if not can_manage:
+            d["password_plain"] = None
+        customer_list.append(d)
     return jsonify({
         "ok": True,
         "order": dict(o),
-        "customers": [dict(c) for c in customers],
+        "customers": customer_list,
         "bids": bid_list,
         "min_bid_id": min_id,
         "max_bid_id": max_id,
         "winner_bid_id": o["winner_bid_id"],
-        "can_manage": _can_manage(u, o),
+        "can_manage": can_manage,
         "current_top_price": current_top,
+        "server_time": now_ms(),
     })
 
 
@@ -286,7 +310,10 @@ def toggle_order_status(oid):
 
     if new_status == "disabled":
         conn.execute("UPDATE sales_orders SET status='disabled' WHERE id=?", (oid,))
-        conn.execute("UPDATE customers SET status='disabled' WHERE order_id=?", (oid,))
+        # 只标记因整单停用而禁用的账号，不影响管理员单独停用的账号
+        conn.execute(
+            "UPDATE customers SET status='disabled', disabled_by_order=1 "
+            "WHERE order_id=? AND status='active'", (oid,))
     else:  # 启用
         o = refresh_order_status(conn, oid)
         if o and o["status"] == "finished":
@@ -294,7 +321,8 @@ def toggle_order_status(oid):
             return jsonify({"ok": False, "message": "该报价单已结束，无法启用"})
         conn.execute("UPDATE sales_orders SET status='active' WHERE id=?", (oid,))
         conn.execute(
-            "UPDATE customers SET status='active' WHERE order_id=? AND status='disabled'", (oid,))
+            "UPDATE customers SET status='active', disabled_by_order=0 "
+            "WHERE order_id=? AND disabled_by_order=1", (oid,))
     conn.commit()
     conn.close()
     u = current_user()
@@ -317,6 +345,9 @@ def mark_winner(oid):
     if not _can_manage(u, o):
         conn.close()
         return jsonify({"ok": False, "message": "无权管理该报价单（仅创建者或总管理员）"}), 403
+    if o["mode"] == "auction":
+        conn.close()
+        return jsonify({"ok": False, "message": "竞拍单按结束时最高价自动中标，不支持手动设置"})
     if bid_id is None:
         bid_id = None  # 清除中标
     else:
@@ -417,7 +448,8 @@ def toggle_customer_status(oid, cid):
     if not cust:
         conn.close()
         return jsonify({"ok": False, "message": "临时账号不存在"}), 404
-    conn.execute("UPDATE customers SET status=? WHERE id=?", (new_status, cid))
+    # 手工启停视为管理员明确操作，清除“整单停用”标记
+    conn.execute("UPDATE customers SET status=?, disabled_by_order=0 WHERE id=?", (new_status, cid))
     conn.commit()
     conn.close()
     log_op("admin", u["role"], u["name"],

@@ -126,13 +126,18 @@ document.addEventListener("keydown", e => {
 
 /* 竞拍毫秒级倒计时（客户页 / 管理后台详情页共用） */
 let __cdTimer = null;
+let __serverOffset = 0;
+function syncServerTime(ms) {
+  const n = Number(ms);
+  if (n > 0) __serverOffset = n - Date.now();
+}
 function startCountdown(endStr, elId) {
   stopCountdown();
   const end = new Date((endStr || "").replace(" ", "T")).getTime();
   const el = document.getElementById(elId);
   if (!el || isNaN(end)) return;
   const tick = () => {
-    const d = end - Date.now();
+    const d = end - (Date.now() + __serverOffset);
     if (d <= 0) {
       el.textContent = "已结束";
       clearInterval(__cdTimer);

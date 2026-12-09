@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """认证与通用辅助：登录/登出/当前用户/权限装饰器/操作日志。"""
 import datetime
+import os
+import threading
+import time
 from functools import wraps
 from flask import Blueprint, request, session, jsonify
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -8,12 +11,56 @@ from db import get_conn, now_str
 
 auth_bp = Blueprint("auth", __name__)
 
+# 登录失败限流：同一 IP + 账号 10 分钟内失败 5 次，锁定 5 分钟。
+_LOGIN_FAILS = {}
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_WINDOW = 600
+_LOGIN_MAX_FAILS = 5
+_LOGIN_LOCK_SECONDS = 300
+
 
 def get_ip():
-    xff = request.headers.get("X-Forwarded-For")
-    if xff:
-        return xff.split(",")[0].strip()
+    """默认只信任 remote_addr；部署在可信反代后时设置 TRUST_PROXY=1。"""
+    if os.environ.get("TRUST_PROXY", "0") == "1":
+        xff = request.headers.get("X-Forwarded-For")
+        if xff:
+            return xff.split(",")[0].strip()
     return request.remote_addr or ""
+
+
+def _login_key(username):
+    return (get_ip(), username.strip().lower())
+
+
+def _login_allowed(key):
+    now = time.time()
+    with _LOGIN_LOCK:
+        rec = _LOGIN_FAILS.get(key)
+        if not rec:
+            return True, 0
+        fails, first, locked_until = rec
+        if locked_until and now < locked_until:
+            return False, int(locked_until - now) + 1
+        if now - first > _LOGIN_WINDOW:
+            _LOGIN_FAILS.pop(key, None)
+            return True, 0
+        return True, 0
+
+
+def _record_login_fail(key):
+    now = time.time()
+    with _LOGIN_LOCK:
+        fails, first, _ = _LOGIN_FAILS.get(key, (0, now, 0))
+        if now - first > _LOGIN_WINDOW:
+            fails, first = 0, now
+        fails += 1
+        locked_until = now + _LOGIN_LOCK_SECONDS if fails >= _LOGIN_MAX_FAILS else 0
+        _LOGIN_FAILS[key] = (fails, first, locked_until)
+
+
+def _clear_login_fail(key):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(key, None)
 
 
 def current_user():
@@ -107,17 +154,24 @@ def login():
     if not username or not password:
         return jsonify({"ok": False, "message": "请输入账号和密码"})
 
+    key = _login_key(username)
+    allowed, wait = _login_allowed(key)
+    if not allowed:
+        return jsonify({"ok": False, "message": "登录失败次数过多，请 %d 秒后再试" % wait}), 429
+
     conn = get_conn()
     # 1) 管理员
     row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
     if row:
+        if not check_password_hash(row["password_hash"], password):
+            conn.close()
+            _record_login_fail(key)
+            log_op("admin", row["role"], row["display_name"] or row["username"], "登录失败", "账号", "密码错误")
+            return jsonify({"ok": False, "message": "账号或密码错误"})
         if row["status"] != "active":
             conn.close()
             return jsonify({"ok": False, "message": "该管理员账号已停用"})
-        if not check_password_hash(row["password_hash"], password):
-            conn.close()
-            log_op("admin", row["role"], row["display_name"] or row["username"], "登录失败", "账号", "密码错误")
-            return jsonify({"ok": False, "message": "账号或密码错误"})
+        _clear_login_fail(key)
         session.clear()
         session["uid"] = row["id"]
         session["utype"] = "admin"
@@ -133,10 +187,17 @@ def login():
     if row:
         if not check_password_hash(row["password_hash"], password):
             conn.close()
+            _record_login_fail(key)
             log_op("customer", None, row["cust_name"], "登录失败", "临时账号", "密码错误")
             return jsonify({"ok": False, "message": "账号或密码错误"})
+        if row["status"] != "active":
+            conn.close()
+            return jsonify({"ok": False, "message": "临时账号已失效"})
         order = conn.execute("SELECT * FROM sales_orders WHERE id=?", (row["order_id"],)).fetchone()
-        blocked = order and order["status"] in ("disabled", "deleted")
+        if order and order["status"] in ("disabled", "deleted"):
+            conn.close()
+            return jsonify({"ok": False, "message": "该报价单已停用或删除"})
+        _clear_login_fail(key)
         session.clear()
         session["uid"] = row["id"]
         session["utype"] = "customer"
@@ -145,10 +206,10 @@ def login():
         session["uorder"] = row["order_id"]
         conn.close()
         log_op("customer", None, row["cust_name"], "登录", "报价单#%s" % row["order_id"])
-        return jsonify({"ok": True, "type": "customer", "name": row["cust_name"],
-                        "blocked": bool(blocked)})
+        return jsonify({"ok": True, "type": "customer", "name": row["cust_name"]})
 
     conn.close()
+    _record_login_fail(key)
     return jsonify({"ok": False, "message": "账号或密码错误"})
 
 

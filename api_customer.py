@@ -4,7 +4,7 @@ import datetime
 import math
 from flask import Blueprint, request, jsonify, session
 from db import get_conn, now_str
-from logic import parse_dt, refresh_order_status
+from logic import parse_dt, refresh_order_status, now_ms
 from auth import customer_required, log_op
 from ws import broadcast_order, broadcast_admin
 
@@ -31,8 +31,6 @@ def get_order():
         "SELECT price, remark, updated_at, submit_count, created_at FROM bids WHERE customer_id=?",
         (c["id"],),
     ).fetchone()
-    # 加锁读取当前最高价，避免并发加价读到同一价格而并列。
-    conn.execute("BEGIN IMMEDIATE")
     top = conn.execute(
         "SELECT MAX(price) p FROM bids WHERE order_id=?", (o["id"],)
     ).fetchone()["p"]
@@ -60,6 +58,7 @@ def get_order():
         "customer": {"cust_name": c["cust_name"], "username": c["username"], "status": c["status"]},
         "mybid": dict(mybid) if mybid else None,
         "message": message,
+        "server_time": now_ms(),
     })
 
 
@@ -122,6 +121,11 @@ def submit_bid():
             (o["id"], c["id"], price, remark, now_str(), now_str()),
         )
         action = "提交报价"
+    conn.execute(
+        "INSERT INTO bid_events(order_id, customer_id, price, delta, remark, created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (o["id"], c["id"], price, None, remark, now_str()),
+    )
     conn.commit()
     conn.close()
     log_op("customer", None, c["cust_name"], action, "报价单#%s" % o["id"], "报价 %.2f" % price)
@@ -192,6 +196,11 @@ def auction_bid():
             "VALUES(?,?,?,NULL,?,?,1)",
             (o["id"], c["id"], new_price, now_str(), now_str()),
         )
+    conn.execute(
+        "INSERT INTO bid_events(order_id, customer_id, price, delta, remark, created_at) "
+        "VALUES(?,?,?,?,NULL,?)",
+        (o["id"], c["id"], new_price, delta, now_str()),
+    )
     conn.commit()
     conn.close()
     log_op("customer", None, c["cust_name"], "竞拍加价", "报价单#%s" % o["id"],

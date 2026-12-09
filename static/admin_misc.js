@@ -49,6 +49,12 @@ async function doReport() {
     </table></div>`;
 }
 
+function csvCell(v) {
+  let s = String(v == null ? "" : v);
+  // 防 Excel 公式注入：以 = + - @ 或制表符/回车开头的单元格前置单引号
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
 function exportReportCSV() {
   const rows = window.__reportRows || [];
   if (!rows.length) { toast("没有可导出的数据", false); return; }
@@ -56,8 +62,8 @@ function exportReportCSV() {
   const lines = [head.join(",")];
   rows.forEach(x => {
     lines.push([x.order_date, x.title, x.material_name, x.spec || "", x.quantity || "", x.unit || "",
-      x.cust_name, x.price, (x.remark || "").replace(/,/g, "，"), x.updated_at, x.order_status,
-      x.is_winner ? "是" : "否"].map(v => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`).join(","));
+      x.cust_name, x.price, x.remark || "", x.updated_at, x.order_status,
+      x.is_winner ? "是" : "否"].map(csvCell).join(","));
   });
   downloadCSV(lines.join("\n"), "报价报表.csv");
 }
@@ -77,7 +83,7 @@ async function loadLogs() {
   document.getElementById("nav").innerHTML = adminNav();
   document.getElementById("page").innerHTML = `
     <div class="card">
-      <h2>操作日志 <span class="muted">${ME.role === "sub" ? "（子管理员可查看其他子管理员与客户日志，不含总管理员）" : "（全部操作日志）"}</span></h2>
+      <h2>操作日志 <span class="muted">${ME.role === "sub" ? "（仅显示本人的操作记录）" : "（全部操作日志）"}</span></h2>
       <div class="grid-2">
         <div class="field"><label>开始日期</label><input id="lg-start" type="date"></div>
         <div class="field"><label>结束日期</label><input id="lg-end" type="date"></div>

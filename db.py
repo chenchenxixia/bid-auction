@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS customers (
     password_hash TEXT NOT NULL,
     password_plain TEXT,                        -- 临时明文密码（供管理员线下分发）
     status TEXT NOT NULL DEFAULT 'active',      -- active / expired / disabled
+    disabled_by_order INTEGER NOT NULL DEFAULT 0, -- 1=因整单停用而禁用，整单启用时恢复
     created_at TEXT,
     FOREIGN KEY(order_id) REFERENCES sales_orders(id)
 );
@@ -75,6 +76,17 @@ CREATE TABLE IF NOT EXISTS bids (
     FOREIGN KEY(order_id) REFERENCES sales_orders(id),
     FOREIGN KEY(customer_id) REFERENCES customers(id)
 );
+CREATE TABLE IF NOT EXISTS bid_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL,
+    customer_id INTEGER NOT NULL,
+    price REAL NOT NULL,
+    delta REAL,                                 -- 竞拍加价幅度；一口价为空
+    remark TEXT,
+    created_at TEXT,
+    FOREIGN KEY(order_id) REFERENCES sales_orders(id),
+    FOREIGN KEY(customer_id) REFERENCES customers(id)
+);
 CREATE TABLE IF NOT EXISTS operation_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT,
@@ -93,6 +105,7 @@ CREATE TABLE IF NOT EXISTS app_meta (
 );
 CREATE INDEX IF NOT EXISTS idx_customers_order ON customers(order_id);
 CREATE INDEX IF NOT EXISTS idx_bids_order ON bids(order_id);
+CREATE INDEX IF NOT EXISTS idx_bid_events_order ON bid_events(order_id);
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON operation_logs(ts);
 """
 
@@ -133,6 +146,8 @@ def _migrate(conn):
     cc = cols("customers")
     if "client_id" not in cc:
         conn.execute("ALTER TABLE customers ADD COLUMN client_id INTEGER")
+    if "disabled_by_order" not in cc:
+        conn.execute("ALTER TABLE customers ADD COLUMN disabled_by_order INTEGER NOT NULL DEFAULT 0")
     # 回填老数据编号（JP+日期+6位流水，删除不复用）
     rows = conn.execute(
         "SELECT id, order_date FROM sales_orders WHERE order_no IS NULL OR order_no='' ORDER BY id"

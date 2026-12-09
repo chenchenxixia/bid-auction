@@ -5,7 +5,8 @@
 """
 import os
 import secrets
-from flask import Flask, send_from_directory
+from flask import Flask, jsonify, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 from db import init_db
 from auth import auth_bp
@@ -43,6 +44,15 @@ def security_headers(resp):
     resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
     return resp
+
+
+@app.errorhandler(Exception)
+def handle_error(e):
+    """API 统一返回 JSON，避免前端拿到 HTML 500。"""
+    if isinstance(e, HTTPException):
+        return jsonify({"ok": False, "message": e.description}), e.code
+    app.logger.exception("未处理的服务器异常")
+    return jsonify({"ok": False, "message": "服务器内部错误"}), 500
 
 # 竞拍实时 WebSocket（事件驱动广播）
 from ws import register_sock as _register_sock

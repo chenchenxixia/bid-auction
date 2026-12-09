@@ -65,6 +65,7 @@ docker compose logs -f bid-auction
 - 首次启动若未设置 `ADMIN_PASSWORD`，日志中会打印随机生成的管理员密码。
 - 默认访问地址：<http://localhost:5091>
 - 数据保存在宿主机 `./data/bid_auction.db`。
+- 容器以非 root 用户 `appuser`（uid `10001`）运行；入口脚本会自动修正 `data/` 的属主。若使用外部目录挂载，请确保该目录可被 uid `10001` 写入。
 
 ### 方式二：本地运行
 
@@ -102,6 +103,8 @@ BASE_URL=http://127.0.0.1:5091 ADMIN_PASSWORD=your-strong-password \
 | `BID_AUCTION_DATA_DIR` | `./data` | 数据目录。 |
 | `BID_AUCTION_DB_PATH` | `<DATA_DIR>/bid_auction.db` | SQLite 文件路径，优先级高于数据目录。 |
 | `SESSION_COOKIE_SECURE` | `0` | HTTPS 部署时设为 `1`。 |
+| `TRUST_PROXY` | `0` | 部署在可信反向代理后设为 `1`，才会信任 `X-Forwarded-For`（用于日志与登录限流）。 |
+| `ALLOWED_WS_ORIGINS` | 空 | WebSocket 允许的来源，多个用逗号分隔；留空时校验同源 `Host`。 |
 
 ## 使用流程
 
@@ -213,7 +216,8 @@ HTTPS 部署时设置 `SESSION_COOKIE_SECURE=1`。
 WebSocket 广播使用**进程内连接表**，因此必须单进程运行：
 
 - 不要使用 `gunicorn -w 4` 或多副本容器；
-- 当前 `python app.py` 内置服务器带 `threaded=True`，适合内网小规模使用；
+- Docker 镜像使用 `gunicorn -k gevent -w 1`，单进程即可支撑 WebSocket 广播；
+- 直接执行 `python app.py` 时用的是 Flask 内置服务器，仅建议本地开发/内网小规模使用；
 - 如果未来需要多 worker / 多实例，请把 `ws.py` 的广播改为 Redis pub/sub。
 
 ### 数据备份
@@ -230,9 +234,11 @@ WAL 模式下请使用 `.backup` 或先停容器再复制，避免只拷贝主�
 
 - **务必修改初始管理员密码**，并为生产环境设置固定 `SECRET_KEY`。
 - 临时账号密码以明文保存在 `customers.password_plain`，这是为了支持管理员“信息复制”并线下分发；请限制数据库文件访问权限，并定期清理历史数据。
-- 本项目默认不包含登录限流、双因素认证、密码复杂度策略；建议部署在内网或 VPN 后，或在前置网关注入访问控制。
+- 内置基础登录限流：同一 IP + 账号 10 分钟内失败 5 次，锁定 5 分钟；仍建议配合网关/WAF 做更细的访问控制。
+- 未内置双因素认证与密码复杂度策略；建议部署在内网或 VPN 后，或在前置网关注入访问控制。
 - 所有修改类请求依赖 Cookie Session + `SameSite=Lax` 防护 CSRF；如需跨域部署，请自行增加 CSRF Token 与严格的 CORS 白名单。
-- 生产环境请勿使用 Flask 开发服务器直接暴露公网；至少放在反向代理之后，并限制访问来源。
+- WebSocket 默认校验 `Origin` 与 `Host` 同源；特殊反代场景可用 `ALLOWED_WS_ORIGINS` 显式放行。
+- 生产环境请勿使用 Flask 开发服务器直接暴露公网；Docker 镜像已改用 gunicorn + gevent，仍建议放在反向代理之后并限制访问来源。
 
 安全问题请参见 [SECURITY.md](SECURITY.md)。
 

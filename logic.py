@@ -3,6 +3,7 @@
 import datetime
 import secrets
 import string
+import time
 from werkzeug.security import generate_password_hash
 from db import get_conn, now_str
 
@@ -17,6 +18,49 @@ def parse_dt(s):
         except ValueError:
             continue
     return None
+
+
+def now_ms():
+    """当前服务器时间（毫秒），供前端校正倒计时。"""
+    return int(time.time() * 1000)
+
+
+def refresh_all_orders(conn):
+    """批量刷新状态：列表页一次处理所有到期单，避免逐单查询/提交。"""
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    changed = False
+    # 竞拍到期的：最高价自动中标
+    cur = conn.execute(
+        "UPDATE sales_orders SET winner_bid_id = COALESCE("
+        "  (SELECT b.id FROM bids b WHERE b.order_id=sales_orders.id "
+        "   ORDER BY b.price DESC, b.updated_at ASC LIMIT 1), winner_bid_id), "
+        "status='finished' "
+        "WHERE status='active' AND mode='auction' AND bid_end_time IS NOT NULL "
+        "  AND bid_end_time <> '' AND datetime(bid_end_time) < datetime(?)",
+        (now,),
+    )
+    changed = changed or cur.rowcount > 0
+    # 一口价到期的：只结束，中标由管理员决定
+    cur = conn.execute(
+        "UPDATE sales_orders SET status='finished' "
+        "WHERE status='active' AND IFNULL(mode,'one_price') <> 'auction' "
+        "  AND bid_end_time IS NOT NULL AND bid_end_time <> '' "
+        "  AND datetime(bid_end_time) < datetime(?)",
+        (now,),
+    )
+    changed = changed or cur.rowcount > 0
+    # 结束满 2 小时的报价单，临时账号统一失效
+    cur = conn.execute(
+        "UPDATE customers SET status='expired' "
+        "WHERE status IN ('active','disabled') AND order_id IN ("
+        "  SELECT id FROM sales_orders WHERE status='finished' "
+        "  AND bid_end_time IS NOT NULL AND bid_end_time <> '' "
+        "  AND datetime(bid_end_time, '+2 hours') < datetime(?))",
+        (now,),
+    )
+    changed = changed or cur.rowcount > 0
+    if changed:
+        conn.commit()
 
 
 def refresh_order_status(conn, order_id):

@@ -5,6 +5,7 @@ async function showOrderDetail(id) {
   page.innerHTML = `<div class="card"><div class="muted">加载中…</div></div>`;
   const r = await api(`/api/admin/orders/${id}`);
   if (!r.ok) { page.innerHTML = `<div class="card"><div class="notice notice-danger">${esc(r.message)}</div></div>`; return; }
+  syncServerTime(r.server_time);
   const o = r.order;
   const isAuc = o.mode === "auction";
   __curDetail = { isAuc, oid: o.id };
@@ -21,11 +22,16 @@ async function showOrderDetail(id) {
       : c.status === "disabled"
         ? `<button class="btn btn-success btn-sm" onclick="toggleCustomer(${o.id},${c.id},'active')">启用</button>`
         : "") : "";
+    const pwdCell = r.can_manage
+      ? `<code>${esc(c.password_plain || "-")}</code>`
+      : `<span class="muted">仅创建者可查看</span>`;
+    const copyBtn = r.can_manage
+      ? `<button class="btn btn-ghost btn-sm" onclick="copyAccount(${c.id})">信息复制</button>` : "";
     return `<tr><td>${esc(c.cust_name)}</td><td>${esc(c.username)}</td>
-      <td><code>${esc(c.password_plain || "-")}</code></td>
+      <td>${pwdCell}</td>
       <td><span class="tag ${stCls}">${st}</span></td>
       <td style="white-space:nowrap;display:flex;gap:8px">
-        <button class="btn btn-ghost btn-sm" onclick="copyAccount(${c.id})">信息复制</button>
+        ${copyBtn}
         ${btn}
       </td></tr>`;
   }).join("");
@@ -45,6 +51,7 @@ async function showOrderDetail(id) {
           ${o.remark ? `<div style="margin-top:8px;font-size:14px;color:#475569">备注：${esc(o.remark)}</div>` : ""}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-ghost" onclick="showBidEvents(${o.id})">报价流水</button>
           <button class="btn btn-ghost" onclick="showOrderLogs(${o.id})">修改记录</button>
           ${r.can_manage ? `
           <button class="btn btn-ghost" onclick="editOrder(${o.id})">修改</button>
@@ -77,6 +84,11 @@ async function showOrderDetail(id) {
 }
 
 let __adStream = null;
+let __adWanted = false;
+let __adRetry = 0;
+let __adTimer = null;
+let __adPing = null;
+let __adOid = null;
 let __curDetail = null;
 let __detailCustomers = [];
 function bidRowsHtml(bids, minId, maxId, winnerId, isAuc, oid) {
@@ -97,10 +109,27 @@ function bidRowsHtml(bids, minId, maxId, winnerId, isAuc, oid) {
   }).join("");
 }
 function startAdminStream(id) {
-  stopAdminStream();
+  if (__adWanted && __adOid === id && __adStream &&
+      (__adStream.readyState === WebSocket.CONNECTING || __adStream.readyState === WebSocket.OPEN)) return;
+  __adWanted = true;
+  __adOid = id;
+  __adRetry = 0;
+  connectAdminStream();
+}
+function connectAdminStream() {
+  if (!__adWanted || !__adOid) return;
+  if (__adTimer) { clearTimeout(__adTimer); __adTimer = null; }
+  if (__adStream) { try { __adStream.close(); } catch (e) {} __adStream = null; }
+  const id = __adOid;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  __adStream = new WebSocket(`${proto}://${location.host}/ws/admin/order/${id}`);
-  __adStream.onmessage = (e) => {
+  const ws = new WebSocket(`${proto}://${location.host}/ws/admin/order/${id}`);
+  __adStream = ws;
+  ws.onopen = () => {
+    __adRetry = 0;
+    if (__adPing) clearInterval(__adPing);
+    __adPing = setInterval(() => { try { ws.send("ping"); } catch (e) {} }, 25000);
+  };
+  ws.onmessage = (e) => {
     try {
       const d = JSON.parse(e.data);
       const el = document.getElementById("ad-top");
@@ -112,8 +141,24 @@ function startAdminStream(id) {
       }
     } catch (err) { /* ignore */ }
   };
+  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  ws.onclose = () => {
+    if (__adPing) { clearInterval(__adPing); __adPing = null; }
+    if (__adStream === ws) __adStream = null;
+    if (!__adWanted || __adOid !== id) return;
+    if (__adStream) return; // 已经有更新的一条连接，不要在旧连接关闭时再排重连
+    const delay = Math.min(1000 * Math.pow(2, __adRetry), 15000);
+    __adRetry += 1;
+    __adTimer = setTimeout(connectAdminStream, delay);
+  };
 }
-function stopAdminStream() { if (__adStream) { __adStream.close(); __adStream = null; } }
+function stopAdminStream() {
+  __adWanted = false;
+  __adOid = null;
+  if (__adTimer) { clearTimeout(__adTimer); __adTimer = null; }
+  if (__adPing) { clearInterval(__adPing); __adPing = null; }
+  if (__adStream) { try { __adStream.close(); } catch (e) {} __adStream = null; }
+}
 
 async function markWinner(id, bidId) {
   confirmModal(bidId ? "标记中标" : "取消中标",
@@ -212,6 +257,23 @@ async function showOrderLogs(id) {
     <div style="overflow:auto;max-height:60vh"><table>
       <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th></tr></thead>
       <tbody>${rows || `<tr><td colspan="5" class="muted" style="text-align:center">暂无记录</td></tr>`}</tbody>
+    </table></div>
+    <div class="actions"><button class="btn btn-primary" onclick="closeModal()">关闭</button></div>`);
+}
+
+/* 报价/加价流水：完整时间线 */
+async function showBidEvents(id) {
+  const r = await api(`/api/admin/orders/${id}/bid-events`);
+  if (!r.ok) { toast(r.message || "加载失败", false); return; }
+  const rows = r.rows.map(x => `<tr>
+    <td>${fmt(x.created_at)}</td><td>${esc(x.cust_name)}</td>
+    <td><b>${esc(x.price)}</b></td><td>${x.delta == null ? "-" : "+" + esc(x.delta)}</td>
+    <td>${esc(x.remark || "-")}</td></tr>`).join("");
+  showModal(`
+    <h3>报价流水</h3>
+    <div style="overflow:auto;max-height:60vh"><table>
+      <thead><tr><th>时间</th><th>客户</th><th>报价单价</th><th>加价</th><th>备注</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5" class="muted" style="text-align:center">暂无报价记录</td></tr>`}</tbody>
     </table></div>
     <div class="actions"><button class="btn btn-primary" onclick="closeModal()">关闭</button></div>`);
 }

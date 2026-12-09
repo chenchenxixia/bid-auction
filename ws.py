@@ -5,9 +5,11 @@
 需改用 Redis pub/sub 跨进程广播；当前为单容器单进程，直接可用。
 """
 import json
+import os
 import threading
+from urllib.parse import urlparse
 
-from flask import session
+from flask import request, session
 from flask_sock import Sock
 
 from db import get_conn
@@ -45,22 +47,47 @@ def _snapshot(conn, oid):
     }
 
 
-def broadcast_order(oid, data):
+def _broadcast(registry, oid, data):
+    """锁内只拷贝连接列表，锁外发送；慢客户端不会阻塞其他广播。"""
+    payload = json.dumps(data)
     with _lock:
-        for ws in list(WS_ORDER.get(oid, ())):
-            try:
-                ws.send(json.dumps(data))
-            except Exception:
-                pass
+        targets = list(registry.get(oid, ()))
+    dead = []
+    for ws in targets:
+        try:
+            ws.send(payload)
+        except Exception:
+            dead.append(ws)
+    if dead:
+        with _lock:
+            bucket = registry.get(oid)
+            if bucket:
+                for ws in dead:
+                    bucket.discard(ws)
+                if not bucket:
+                    registry.pop(oid, None)
+
+
+def broadcast_order(oid, data):
+    _broadcast(WS_ORDER, oid, data)
 
 
 def broadcast_admin(oid, data):
-    with _lock:
-        for ws in list(WS_ADMIN.get(oid, ())):
-            try:
-                ws.send(json.dumps(data))
-            except Exception:
-                pass
+    _broadcast(WS_ADMIN, oid, data)
+
+
+def _origin_ok():
+    """允许同源页面连接；如部署在特殊反代后，可用 ALLOWED_WS_ORIGINS 覆盖。"""
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    allowed = os.environ.get("ALLOWED_WS_ORIGINS", "")
+    if allowed:
+        return origin.rstrip("/") in [x.strip().rstrip("/") for x in allowed.split(",") if x.strip()]
+    try:
+        return urlparse(origin).netloc == request.host
+    except Exception:
+        return False
 
 
 def _admin_view_ok(uid, role, o):
@@ -77,6 +104,9 @@ def register_sock(app):
 
     @sock.route("/ws/order")
     def ws_order(ws):
+        if not _origin_ok():
+            ws.close()
+            return
         uid = session.get("uid")
         conn = get_conn()
         c = conn.execute("SELECT * FROM customers WHERE id=?", (uid,)).fetchone() if uid else None
@@ -102,6 +132,9 @@ def register_sock(app):
 
     @sock.route("/ws/admin/order/<int:oid>")
     def ws_admin(ws, oid):
+        if not _origin_ok():
+            ws.close()
+            return
         uid = session.get("uid")
         if not uid:
             ws.close()

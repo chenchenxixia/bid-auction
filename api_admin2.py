@@ -11,19 +11,26 @@ admin2_bp = Blueprint("admin2", __name__)
 @admin2_bp.route("/api/admin/customer-history", methods=["GET"])
 @admin_required
 def customer_history():
+    u = current_user()
     cust_name = (request.args.get("cust_name") or "").strip()
     if not cust_name:
         return jsonify({"ok": False, "message": "请输入客商名称"})
-    conn = get_conn()
-    rows = conn.execute(
+    sql = (
         "SELECT o.id AS order_id, o.title, o.material_name, o.order_date, o.bid_end_time, "
         "o.status AS order_status, o.winner_bid_id, c.cust_name, c.username, c.status AS cust_status, "
         "b.id AS bid_id, b.price, b.remark, b.updated_at, b.submit_count "
         "FROM customers c JOIN sales_orders o ON c.order_id=o.id "
         "LEFT JOIN bids b ON b.customer_id=c.id "
-        "WHERE c.cust_name LIKE ? ORDER BY o.id DESC",
-        ("%" + cust_name + "%",),
-    ).fetchall()
+        "WHERE c.cust_name LIKE ? AND o.status!='deleted'"
+    )
+    args = ["%" + cust_name + "%"]
+    # 子管理员仅能查自己创建或被授权的报价单
+    if u["role"] != "super":
+        sql += " AND (o.created_by_id=? OR ','||IFNULL(o.authorized_ids,'')||',' LIKE ?)"
+        args += [u["id"], "," + str(u["id"]) + ","]
+    sql += " ORDER BY o.id DESC"
+    conn = get_conn()
+    rows = conn.execute(sql, args).fetchall()
     conn.close()
     result = []
     for r in rows:
@@ -241,8 +248,32 @@ def order_logs(oid):
         return jsonify({"ok": False, "message": "无权查看该报价单"}), 403
     rows = conn.execute(
         "SELECT ts, ip, operator_type, operator_role, operator_name, action, target, detail "
-        "FROM operation_logs WHERE target LIKE ? ORDER BY id DESC LIMIT 200",
-        ("%" + "报价单#" + str(oid) + "%",),
+        "FROM operation_logs WHERE target = ? ORDER BY id DESC LIMIT 200",
+        ("报价单#" + str(oid),),
+    ).fetchall()
+    conn.close()
+    return jsonify({"ok": True, "rows": [dict(r) for r in rows]})
+
+
+@admin2_bp.route("/api/admin/orders/<int:oid>/bid-events", methods=["GET"])
+@admin_required
+def order_bid_events(oid):
+    """报价/加价流水（完整时间线，用于事后审计）。"""
+    from api_admin import _can_view
+    u = current_user()
+    conn = get_conn()
+    o = conn.execute("SELECT * FROM sales_orders WHERE id=?", (oid,)).fetchone()
+    if not o or o["status"] == "deleted":
+        conn.close()
+        return jsonify({"ok": False, "message": "报价单不存在"}), 404
+    if not _can_view(u, o):
+        conn.close()
+        return jsonify({"ok": False, "message": "无权查看该报价单"}), 403
+    rows = conn.execute(
+        "SELECT e.id, e.price, e.delta, e.remark, e.created_at, c.cust_name "
+        "FROM bid_events e JOIN customers c ON e.customer_id=c.id "
+        "WHERE e.order_id=? ORDER BY e.id DESC LIMIT 1000",
+        (oid,),
     ).fetchall()
     conn.close()
     return jsonify({"ok": True, "rows": [dict(r) for r in rows]})

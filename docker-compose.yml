@@ -1,7 +1,7 @@
 services:
   bid-auction:
     build: .
-    image: bid-auction:latest
+    image: ${BID_AUCTION_IMAGE:-bid-auction:latest}
     container_name: bid-auction
     restart: unless-stopped
     ports:
@@ -14,6 +14,10 @@ services:
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       # HTTPS 部署时设为 1
       - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-0}
+      # 可信反代后设为 1，才信任 X-Forwarded-For
+      - TRUST_PROXY=${TRUST_PROXY:-0}
+      # 可选：WebSocket 允许的来源（逗号分隔），留空校验同源
+      - ALLOWED_WS_ORIGINS=${ALLOWED_WS_ORIGINS:-}
     volumes:
       - ./data:/app/data
     healthcheck:

@@ -1,18 +1,49 @@
 /* 客户界面：查看本报价单 + 提交/修改报价（一口价）/ 竞拍加价 */
 let CUR_ORDER = null;
 let __aucPoll = null;
+let __aucWanted = false;
+let __aucRetry = 0;
+let __aucTimer = null;
+let __aucPing = null;
 
 let __myPrice = null;
 function startAuctionPoll() {
-  stopAuctionPoll();
+  // 已经连上/正在连时不要重复重建（每次加价后 renderCustomer 会再次调用）
+  if (__aucWanted && __aucPoll &&
+      (__aucPoll.readyState === WebSocket.CONNECTING || __aucPoll.readyState === WebSocket.OPEN)) return;
+  __aucWanted = true;
+  __aucRetry = 0;
+  connectAuctionPoll();
+}
+function connectAuctionPoll() {
+  if (!__aucWanted) return;
+  if (__aucTimer) { clearTimeout(__aucTimer); __aucTimer = null; }
+  if (__aucPoll) { try { __aucPoll.close(); } catch (e) {} __aucPoll = null; }
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  __aucPoll = new WebSocket(`${proto}://${location.host}/ws/order`);
-  __aucPoll.onmessage = (e) => {
+  const ws = new WebSocket(`${proto}://${location.host}/ws/order`);
+  __aucPoll = ws;
+  ws.onopen = () => {
+    __aucRetry = 0;
+    if (__aucPing) clearInterval(__aucPing);
+    // 浏览器没有原生 ping，发文本帧保活，避免反代空闲超时断连
+    __aucPing = setInterval(() => { try { ws.send("ping"); } catch (e) {} }, 25000);
+  };
+  ws.onmessage = (e) => {
     try {
       const d = JSON.parse(e.data);
       if (d.my_price !== undefined) __myPrice = d.my_price;
       if (d.top !== undefined) updateAucTop(d.top);
     } catch (err) { /* ignore */ }
+  };
+  ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  ws.onclose = () => {
+    if (__aucPing) { clearInterval(__aucPing); __aucPing = null; }
+    if (__aucPoll === ws) __aucPoll = null;
+    if (!__aucWanted) return;
+    if (__aucPoll) return; // 已经有更新的一条连接，不要在旧连接关闭时再排重连
+    const delay = Math.min(1000 * Math.pow(2, __aucRetry), 15000);
+    __aucRetry += 1;
+    __aucTimer = setTimeout(connectAuctionPoll, delay);
   };
 }
 function updateAucTop(top) {
@@ -25,10 +56,16 @@ function updateAucTop(top) {
     hold.style.color = leading ? "#e5484d" : "#20b26b";
   }
 }
-function stopAuctionPoll() { if (__aucPoll) { __aucPoll.close(); __aucPoll = null; } }
+function stopAuctionPoll() {
+  __aucWanted = false;
+  if (__aucTimer) { clearTimeout(__aucTimer); __aucTimer = null; }
+  if (__aucPing) { clearInterval(__aucPing); __aucPing = null; }
+  if (__aucPoll) { try { __aucPoll.close(); } catch (e) {} __aucPoll = null; }
+}
 
 async function renderCustomer() {
   const r = await api("/api/order");
+  if (r.ok) syncServerTime(r.server_time);
   const page = document.getElementById("page");
   document.getElementById("nav").innerHTML = "";
   if (!r.ok) {
