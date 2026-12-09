@@ -52,7 +52,7 @@
 ### 方式一：Docker Compose（推荐）
 
 ```bash
-git clone https://github.com/<your-name>/bid-auction.git
+git clone https://github.com/chenchenxixia/bid-auction.git
 cd bid-auction
 
 cp .env.example .env
